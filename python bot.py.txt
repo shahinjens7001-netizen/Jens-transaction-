@@ -1,0 +1,277 @@
+"import os
+import requests
+import json
+from datetime import datetime
+from telegram import Bot, Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+
+# ================= CONFIG =================
+BOT_TOKEN = os.environ.get(""8082478267:AAEo7KTH3vU15erA0bKfwp5FHSDhS5AURyE"", """")
+CHANNEL_ID = os.environ.get(""-1003887760558"", """")
+ETHERSCAN_API_KEY = os.environ.get(""7MXADNHBERW4PPWHNVIRD7BS8HEC9G7CX4"", """")
+ADMIN_ID = int(os.environ.get(""7741016806"", ""0""))
+CHECK_INTERVAL = 10
+
+WALLETS_FILE = ""wallets.json""
+STATE_FILE = ""state.json""
+SENT_TX_FILE = ""sent_txs.json""
+
+ETHERSCAN_BASE = ""https://api.etherscan.io/v2/api?chainid=1""
+
+TOKEN_CONTRACTS = {
+    ""USDC"": ""0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"",
+    ""USDT"": ""0xdAC17F958D2ee523a2206206994597C13D831ec7"",
+}
+
+# ================= UTILS =================
+def load_json(file, default):
+    try:
+        with open(file, ""r"") as f:
+            return json.load(f)
+    except:
+        return default
+
+
+def save_json(file, data):
+    with open(file, ""w"") as f:
+        json.dump(data, f, indent=2)
+
+
+wallets = load_json(WALLETS_FILE, {})
+state = load_json(STATE_FILE, {})
+sent_txs = set(load_json(SENT_TX_FILE, []))
+
+
+def is_tx_sent(tx_hash):
+    return tx_hash in sent_txs
+
+
+def mark_tx_sent(tx_hash):
+    sent_txs.add(tx_hash)
+    save_json(SENT_TX_FILE, list(sent_txs))
+
+# ================= ETHERSCAN HELPERS =================
+def get_latest_block():
+    try:
+        r = requests.get(
+            f""{ETHERSCAN_BASE}&module=proxy&action=eth_blockNumber&apikey={ETHERSCAN_API_KEY}"",
+            timeout=10,
+        ).json()
+        return int(r[""result""], 16)
+    except:
+        return 0
+
+
+def init_wallet_state(address):
+    state[address] = get_latest_block()
+    save_json(STATE_FILE, state)
+
+
+def get_eth_balance(address):
+    try:
+        r = requests.get(
+            f""{ETHERSCAN_BASE}&module=account&action=balance&address={address}&tag=latest&apikey={ETHERSCAN_API_KEY}"",
+            timeout=10,
+        ).json()
+        if r.get(""status"") == ""1"":
+            return round(int(r[""result""]) / 10**18, 6)
+    except:
+        pass
+    return 0
+
+
+def get_token_balance(address, contract):
+    try:
+        r = requests.get(
+            f""{ETHERSCAN_BASE}&module=account&action=tokenbalance""
+            f""&contractaddress={contract}&address={address}&tag=latest""
+            f""&apikey={ETHERSCAN_API_KEY}"",
+            timeout=10,
+        ).json()
+        if r.get(""status"") == ""1"":
+            return round(int(r[""result""]) / 10**6, 6)
+    except:
+        pass
+    return 0
+
+# ================= COMMANDS =================
+async def add_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        address = context.args[0].lower()
+        name = "" "".join(context.args[1:])
+        wallets[address] = name
+        save_json(WALLETS_FILE, wallets)
+        if address not in state:
+            init_wallet_state(address)
+        await update.message.reply_text(f""✅ Wallet added: {name}"")
+    except:
+        await update.message.reply_text(""Use: /addwallet <address> <name>"")
+
+
+async def remove_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    address = context.args[0].lower()
+    wallets.pop(address, None)
+    save_json(WALLETS_FILE, wallets)
+    await update.message.reply_text(""✅ Wallet removed"")
+
+
+async def list_wallets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    msg = """"
+    for a, n in wallets.items():
+        msg += f""{n}\n{a}\n\n""
+    await update.message.reply_text(msg or ""No wallets"")
+
+# ================= ERC20 CHECK =================
+async def check_erc20(context: ContextTypes.DEFAULT_TYPE):
+    bot: Bot = context.bot
+
+    for address, name in wallets.items():
+        last_block = state.get(address, 0)
+
+        r = requests.get(
+            f""{ETHERSCAN_BASE}&module=account&action=tokentx""
+            f""&address={address}&startblock={last_block+1}""
+            f""&sort=asc&apikey={ETHERSCAN_API_KEY}"",
+            timeout=10,
+        ).json()
+
+        if r.get(""status"") != ""1"":
+            continue
+
+        for tx in r[""result""]:
+            tx_hash = tx[""hash""]
+            if is_tx_sent(tx_hash):
+                continue
+
+            block = int(tx[""blockNumber""])
+            state[address] = block
+
+            direction = ""Deposit"" if tx[""to""].lower() == address else ""Withdraw""
+            amount = int(tx[""value""]) / (10 ** int(tx[""tokenDecimal""]))
+
+            t = datetime.fromtimestamp(int(tx[""timeStamp""]))
+
+            msg = f""""""━━━━━━━━━━━━━━━━━━
+🧾 Transaction Alert
+━━━━━━━━━━━━━━━━━━
+
+🆔 TX Hash:
+https://etherscan.io/tx/{tx_hash}
+
+👛 Wallet: {name}
+
+💰 Token: {tx['tokenSymbol']}
+{""🟢 Type: Deposit"" if direction==""Deposit"" else ""🔻 Type: Withdraw""}
+
+➡️ From:
+{tx['from']}
+
+⬅️ To:
+{tx['to']}
+
+📦 Amount: {round(amount,6)} {tx['tokenSymbol']}
+
+📊 Current Balances:
+• ETH: {get_eth_balance(address)}
+• USDC: {get_token_balance(address, TOKEN_CONTRACTS[""USDC""])}
+• USDT: {get_token_balance(address, TOKEN_CONTRACTS[""USDT""])}
+
+⏰ Time: {t.strftime(""%Y-%m-%d %H:%M:%S"")}
+━━━━━━━━━━━━━━━━━━
+""""""
+            await bot.send_message(chat_id=CHANNEL_ID, text=msg)
+            mark_tx_sent(tx_hash)
+
+    save_json(STATE_FILE, state)
+
+# ================= ETH CHECK =================
+async def check_eth(context: ContextTypes.DEFAULT_TYPE):
+    bot: Bot = context.bot
+
+    for address, name in wallets.items():
+        last_block = state.get(address, 0)
+
+        r = requests.get(
+            f""{ETHERSCAN_BASE}&module=account&action=txlist""
+            f""&address={address}&startblock={last_block+1}""
+            f""&sort=asc&apikey={ETHERSCAN_API_KEY}"",
+            timeout=10,
+        ).json()
+
+        if r.get(""status"") != ""1"":
+            continue
+
+        for tx in r[""result""]:
+            if int(tx[""value""]) == 0:
+                continue
+
+            tx_hash = tx[""hash""]
+            if is_tx_sent(tx_hash):
+                continue
+
+            block = int(tx[""blockNumber""])
+            state[address] = block
+            amount = round(int(tx[""value""]) / 10**18, 6)
+
+            t = datetime.fromtimestamp(int(tx[""timeStamp""]))
+
+            msg = f""""""━━━━━━━━━━━━━━━━━━
+🧾 Transaction Alert
+━━━━━━━━━━━━━━━━━━
+
+🆔 TX Hash:
+https://etherscan.io/tx/{tx_hash}
+
+👛 Wallet: {name}
+
+💰 Token: ETH
+{""🟢 Type: Deposit"" if tx[""to""].lower()==address else ""🔻 Type: Withdraw""}
+
+➡️ From:
+{tx['from']}
+
+⬅️ To:
+{tx['to']}
+
+📦 Amount: {amount} ETH
+
+📊 Current Balances:
+• ETH: {get_eth_balance(address)}
+• USDC: {get_token_balance(address, TOKEN_CONTRACTS[""USDC""])}
+• USDT: {get_token_balance(address, TOKEN_CONTRACTS[""USDT""])}
+
+⏰ Time: {t.strftime(""%Y-%m-%d %H:%M:%S"")}
+━━━━━━━━━━━━━━━━━━
+""""""
+            await bot.send_message(chat_id=CHANNEL_ID, text=msg)
+            mark_tx_sent(tx_hash)
+
+    save_json(STATE_FILE, state)
+
+# ================= MAIN =================
+def main():
+    for addr in wallets:
+        if addr not in state:
+            init_wallet_state(addr)
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler(""addwallet"", add_wallet))
+    app.add_handler(CommandHandler(""removewallet"", remove_wallet))
+    app.add_handler(CommandHandler(""wallets"", list_wallets))
+
+    app.job_queue.run_repeating(check_erc20, interval=CHECK_INTERVAL, first=5)
+    app.job_queue.run_repeating(check_eth, interval=CHECK_INTERVAL, first=5)
+
+    print(""✅ Bot running (NO DUPLICATE MODE)"")
+    app.run_polling(stop_signals=None)
+
+
+if __name__ == ""__main__"":
+    main()"
